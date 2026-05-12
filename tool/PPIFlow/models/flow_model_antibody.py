@@ -38,6 +38,66 @@ class FlowModel(nn.Module):
         # Attention trunk
         self.ipa_net = IPAStack(self._model_conf)
 
+    def _run_pairformer(self, init_node_embed, init_edge_embed):
+        if not self._model_conf.pairformer.use:
+            return init_node_embed, init_edge_embed
+
+        motif_mask = None
+        if not torch.is_grad_enabled():
+            return self.conditioning_pair_net(
+                init_node_embed,
+                init_edge_embed,
+                motif_mask,
+                False,
+                False,
+                False,
+                False,
+                None,
+            )
+
+        checkpoint_fn = get_checkpoint_fn()
+        return checkpoint_fn(
+            self.conditioning_pair_net,
+            init_node_embed,
+            init_edge_embed,
+            motif_mask,
+            False,
+            False,
+            False,
+            False,
+            None,
+        )
+
+    def _run_ipa_net(
+        self,
+        node_embed,
+        edge_embed,
+        curr_rigids,
+        node_mask,
+        diffuse_mask,
+        edge_mask,
+    ):
+        if not torch.is_grad_enabled():
+            return self.ipa_net(
+                node_embed,
+                edge_embed,
+                curr_rigids,
+                node_mask,
+                diffuse_mask,
+                edge_mask,
+            )
+
+        checkpoint_fn = get_checkpoint_fn()
+        return checkpoint_fn(
+            self.ipa_net,
+            node_embed,
+            edge_embed,
+            curr_rigids,
+            node_mask,
+            diffuse_mask,
+            edge_mask,
+        )
+
     def forward(self, input_feats):
         node_mask = input_feats['res_mask']    #torch.Size([1, N_res)
         edge_mask = node_mask[:, None] * node_mask[:, :, None]    #torch.Size([1, N_res, N_res])
@@ -54,7 +114,11 @@ class FlowModel(nn.Module):
             motif_groups_mask = input_feats['motif_groups_mask']
 
         res_index = input_feats['res_idx']       #torch.Size([1, N_res])
-        aatype = torch.where(scaffold_mask == 1, torch.tensor(21), input_feats['aatype'])
+        aatype = torch.where(
+            scaffold_mask == 1,
+            torch.full_like(input_feats['aatype'], 21),
+            input_feats['aatype'],
+        )
 
         so3_t = input_feats['so3_t']#torch.Size([1, 1])
         r3_t = input_feats['r3_t']#torch.Size([1, 1])
@@ -90,13 +154,16 @@ class FlowModel(nn.Module):
         )
 
         # multimotif
-        init_edge_motif_embed = self.edge_motif_net(
-            input_feats['trans_1'],
-            input_feats['trans_1'],
-            motif_groups_mask,
-            input_feats['chain_idx']
-        )
-        init_edge_embed += init_edge_motif_embed
+        if "edge_motif_embed" in input_feats:
+            init_edge_motif_embed = input_feats["edge_motif_embed"]
+        else:
+            init_edge_motif_embed = self.edge_motif_net(
+                input_feats['trans_1'],
+                input_feats['trans_1'],
+                motif_groups_mask,
+                input_feats['chain_idx']
+            )
+        init_edge_embed = init_edge_embed + init_edge_motif_embed
 
         # Initial rigids
         curr_rigids = du.create_rigid(rotmats_t, trans_t)
@@ -106,16 +173,16 @@ class FlowModel(nn.Module):
         init_node_embed = init_node_embed * node_mask[..., None]
 
         # pairformer stack (for conditions embedding)
-        if self._model_conf.pairformer.use:
-            motif_mask = None
-            checkpoint_fn = get_checkpoint_fn()
-            node_embed, edge_embed = checkpoint_fn(self.conditioning_pair_net, init_node_embed, init_edge_embed, motif_mask, False, False, False, False, None)
-        else:
-            node_embed = init_node_embed
-            edge_embed = init_edge_embed
+        node_embed, edge_embed = self._run_pairformer(init_node_embed, init_edge_embed)
 
-        checkpoint_fn = get_checkpoint_fn()
-        pred_trans, pred_rotmats = checkpoint_fn(self.ipa_net, node_embed, edge_embed, curr_rigids, node_mask, diffuse_mask, edge_mask)
+        pred_trans, pred_rotmats = self._run_ipa_net(
+            node_embed,
+            edge_embed,
+            curr_rigids,
+            node_mask,
+            diffuse_mask,
+            edge_mask,
+        )
 
         return {
             'pred_trans': pred_trans,#torch.Size([1, N_res, 3])

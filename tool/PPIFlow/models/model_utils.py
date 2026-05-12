@@ -208,6 +208,9 @@ class Dropout(nn.Module):
                 Tensor to which dropout is applied. Can have any shape
                 compatible with self.batch_dim
         """
+        if not self.training or self.r == 0:
+            return x
+
         shape = list(x.shape)
         if self.batch_dim is not None:
             for bd in self.batch_dim:
@@ -420,7 +423,6 @@ def move_final_dim_to_dim(x: torch.Tensor, dim: int) -> torch.Tensor:
         new_order = new_order + tuple(range(dim, n_dim - 1))
 
     return x.permute(new_order)
-
 
 
 

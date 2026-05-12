@@ -125,22 +125,23 @@ __global__ void LayerNormForward(T* input, T* output, T* gamma, T* beta, float* 
 void cuda_layer_norm(at::Tensor* output, at::Tensor* mean, at::Tensor* invvar, at::Tensor* input,
                      int rows, int cols, at::IntArrayRef normalized_shape, at::Tensor* gamma,
                      at::Tensor* beta, double epsilon) {
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
     int grid = (rows + WarpNum - 1) / WarpNum; // each warp process one line
     dim3 block(BlockSzie);
     // add shared memory size
     int shared_meory_size = WarpNum*sizeof(float)*cols;
     if (output->dtype() == torch::kFloat32) {
-        LayerNormForward<float><<<grid, block, shared_meory_size>>>(
+        LayerNormForward<float><<<grid, block, shared_meory_size, stream>>>(
             (float*)input->data_ptr(), (float*)output->data_ptr(), (float*)gamma->data_ptr(),
             (float*)beta->data_ptr(), (float*)mean->data_ptr(), (float*)invvar->data_ptr(), rows,
             cols, epsilon);
     } else if (output->dtype() == torch::kFloat16) {
-        LayerNormForward<at::Half><<<grid, block, shared_meory_size>>>(
+        LayerNormForward<at::Half><<<grid, block, shared_meory_size, stream>>>(
             (at::Half*)input->data_ptr(), (at::Half*)output->data_ptr(),
             (at::Half*)gamma->data_ptr(), (at::Half*)beta->data_ptr(), (float*)mean->data_ptr(),
             (float*)invvar->data_ptr(), rows, cols, epsilon);
     } else if (output->dtype() == torch::kBFloat16) {
-        LayerNormForward<at::BFloat16><<<grid, block, shared_meory_size>>>(
+        LayerNormForward<at::BFloat16><<<grid, block, shared_meory_size, stream>>>(
             (at::BFloat16*)input->data_ptr(), (at::BFloat16*)output->data_ptr(),
             (at::BFloat16*)gamma->data_ptr(), (at::BFloat16*)beta->data_ptr(),
             (float*)mean->data_ptr(), (float*)invvar->data_ptr(), rows, cols, epsilon);
@@ -359,7 +360,7 @@ void HostLayerNormGradient(const V* dout, const U* mean, const U* invvar, at::Te
 
         at::Tensor part_grad_gamma = at::empty({part_size, n2}, input->options().dtype(at::ScalarType::Float));
         at::Tensor part_grad_beta = at::empty_like(part_grad_gamma);
-        LayerNormParamGradStep1<T, U, V><<<dim3(grid_dim_x, grid_dim_y), dim3(32, 32 / num_per_block)>>>(
+        LayerNormParamGradStep1<T, U, V><<<dim3(grid_dim_x, grid_dim_y), dim3(32, 32 / num_per_block), 0, stream>>>(
             n1, n2, dout, input->DATA_PTR<T>(), mean, invvar, part_grad_gamma.DATA_PTR<U>(), part_grad_beta.DATA_PTR<U>()
         );
 
@@ -386,7 +387,7 @@ void HostLayerNormGradient(const V* dout, const U* mean, const U* invvar, at::Te
     cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
 
     const dim3 blocks1(std::min((uint64_t)((n1 + WarpNumPerBlock - 1)/WarpNumPerBlock), (uint64_t)(max_active_blocks * sm_count)));
-    LayerNormInputGrad<<<blocks1, threads1, nshared>>>(dout, input->DATA_PTR<T>(), n1, n2, mean, invvar, U(epsilon), gamma, grad_input);
+    LayerNormInputGrad<<<blocks1, threads1, nshared, stream>>>(dout, input->DATA_PTR<T>(), n1, n2, mean, invvar, U(epsilon), gamma, grad_input);
 }
 
 void cuda_layer_norm_gradient(at::Tensor* dout, at::Tensor* mean, at::Tensor* invvar,

@@ -44,8 +44,8 @@ class EdgeFeatureNet(nn.Module):
 
     def _cross_concat(self, feats_1d, num_batch, num_res):
         return torch.cat([
-            torch.tile(feats_1d[:, :, None, :], (1, 1, num_res, 1)),
-            torch.tile(feats_1d[:, None, :, :], (1, num_res, 1, 1)),
+            feats_1d[:, :, None, :].expand(-1, -1, num_res, -1),
+            feats_1d[:, None, :, :].expand(-1, num_res, -1, -1),
         ], dim=-1).float().reshape([num_batch, num_res, num_res, -1])
 
     def forward(self, s, t, sc_t, p_mask, diffuse_mask, hotspot_mask=None, chain_id=None):
@@ -121,8 +121,8 @@ class AbEdgeFeatureNet(nn.Module):
 
     def _cross_concat(self, feats_1d, num_batch, num_res):
         return torch.cat([
-            torch.tile(feats_1d[:, :, None, :], (1, 1, num_res, 1)),#torch.Size([1, 596, 64])-->torch.Size([1, 596, 596, 64])
-            torch.tile(feats_1d[:, None, :, :], (1, num_res, 1, 1)),
+            feats_1d[:, :, None, :].expand(-1, -1, num_res, -1),#torch.Size([1, 596, 64])-->torch.Size([1, 596, 596, 64])
+            feats_1d[:, None, :, :].expand(-1, num_res, -1, -1),
         ], dim=-1).float().reshape([num_batch, num_res, num_res, -1])#torch.Size([1, 596, 596, 128])-->torch.Size([1, 596, 596, 128])
 
     def forward(self, s, t, sc_t, p_mask, diffuse_mask, hotspot_mask=None, chain_id=None, chain_group_id=None):  #
@@ -186,8 +186,8 @@ class RcFeatureNet(nn.Module):
 
     def _cross_concat_inter(self, feats_1d_res, feats_1d_pnt, num_batch, num_res, num_pnt):
         return torch.cat([
-            torch.tile(feats_1d_res[:, :, None, :], (1, 1, num_pnt, 1)),#torch.Size([1, 596, 64]) -->torch.Size([1, 596, 596, 64])
-            torch.tile(feats_1d_pnt[:, None, :, :], (1, num_res, 1, 1)),#torch.Size([1, 16, 64]) -->torch.Size([1, 16, 16, 64])
+            feats_1d_res[:, :, None, :].expand(-1, -1, num_pnt, -1),#torch.Size([1, 596, 64]) -->torch.Size([1, 596, 596, 64])
+            feats_1d_pnt[:, None, :, :].expand(-1, num_res, -1, -1),#torch.Size([1, 16, 64]) -->torch.Size([1, 16, 16, 64])
         ], dim=-1).float().reshape([num_batch, num_res, num_pnt, -1])#torch.Size([1, 596, 16, 128])-->torch.Size([1, 596, 16, 128])
 
     def forward(self, aatype_feats, aatype_rc_feats, t, rc_t, p_mask, diffuse_mask, hotspot_mask):
@@ -223,11 +223,11 @@ class RcFeatureNet(nn.Module):
         all_edge_feats = [cross_node_feats, dist_feats]
 
         # diff_feat = self._cross_concat(diffuse_mask[..., None], num_batch, num_res)  # torch.Size([1, 596, 596, 2])
-        diff_feat = torch.tile(diffuse_mask[:, :, None, None], (1, 1, num_pnt, 1))
+        diff_feat = diffuse_mask[:, :, None, None].expand(-1, -1, num_pnt, -1)
         all_edge_feats.append(diff_feat)
 
         # hotspot_feat = self._cross_concat(hotspot_mask[..., None], num_batch, num_res)
-        hotspot_feat = torch.tile(hotspot_mask[:, :, None, None], (1, 1, num_pnt, 1))
+        hotspot_feat = hotspot_mask[:, :, None, None].expand(-1, -1, num_pnt, -1)
         all_edge_feats.append(hotspot_feat)
 
         edge_feats = self.edge_embedder(torch.concat(all_edge_feats,

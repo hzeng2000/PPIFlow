@@ -1,3 +1,4 @@
+import os
 import sys
 import math
 from functools import partial, partialmethod
@@ -18,6 +19,105 @@ from core.utils.chunk_utils import chunk_layer
 from core.utils.precision_utils import is_fp16_enabled
 
 # print('fp 16 is enabled: ', is_fp16_enabled())
+
+try:
+    import triton
+    import triton.language as tl
+    HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    HAS_TRITON = False
+
+
+USE_TRITON_TRI_MUL_GATE = os.environ.get("PPIFLOW_USE_TRITON_TRI_MUL_GATE", "0") == "1"
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+if HAS_TRITON:
+    @triton.jit
+    def _tri_mul_gate_pair_kernel(
+        a_p,
+        a_g,
+        b_p,
+        b_g,
+        mask,
+        total: tl.constexpr,
+        c_hidden: tl.constexpr,
+        has_mask: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        valid = offsets < total
+
+        a = tl.load(a_p + offsets, mask=valid, other=0.0)
+        ag = tl.load(a_g + offsets, mask=valid, other=0.0)
+        b = tl.load(b_p + offsets, mask=valid, other=0.0)
+        bg = tl.load(b_g + offsets, mask=valid, other=0.0)
+
+        a = a * tl.sigmoid(ag)
+        b = b * tl.sigmoid(bg)
+        if has_mask:
+            m = tl.load(mask + offsets // c_hidden, mask=valid, other=0.0)
+            a = a * m
+            b = b * m
+
+        tl.store(a_p + offsets, a, mask=valid)
+        tl.store(b_p + offsets, b, mask=valid)
+
+
+def _triton_tri_mul_gate_pair(
+    a_p: torch.Tensor,
+    a_g: torch.Tensor,
+    b_p: torch.Tensor,
+    b_g: torch.Tensor,
+    mask: Optional[torch.Tensor],
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    if not USE_TRITON_TRI_MUL_GATE or not HAS_TRITON:
+        return None
+    if (
+        not a_p.is_cuda
+        or a_p.dtype is torch.bfloat16
+        or a_p.dtype != a_g.dtype
+        or a_p.dtype != b_p.dtype
+        or a_p.dtype != b_g.dtype
+        or not a_p.is_contiguous()
+        or not a_g.is_contiguous()
+        or not b_p.is_contiguous()
+        or not b_g.is_contiguous()
+    ):
+        return None
+    if mask is not None and (not mask.is_cuda or not mask.is_contiguous()):
+        return None
+
+    total = a_p.numel()
+    if total == 0:
+        return a_p, b_p
+
+    block_size = _env_int("PPIFLOW_TRI_MUL_GATE_BLOCK_SIZE", 1024)
+    num_warps = _env_int("PPIFLOW_TRI_MUL_GATE_NUM_WARPS", 4)
+    grid = (triton.cdiv(total, block_size),)
+    mask_arg = mask if mask is not None else a_p
+    _tri_mul_gate_pair_kernel[grid](
+        a_p,
+        a_g,
+        b_p,
+        b_g,
+        mask_arg,
+        total,
+        a_p.shape[-1],
+        mask is not None,
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+    )
+    return a_p, b_p
+
 
 class AdaptiveLayerNorm(nn.Module):
     """
@@ -131,6 +231,17 @@ class Transition(nn.Module):
             x = x.reshape(-1, dim_size)
             chunk_num = 1 if size < 3200 else 8
             chunks = torch.chunk(x, chunk_num, dim=-2)
+            if chunk_num == 1:
+                y = self.layernorm1(chunks[0])
+                a = self.linear_no_bias_a(y)
+                a = F.silu(a, True)
+                b = self.linear_no_bias_b(y)
+                del y
+                b *= a
+                del a
+                b = self.linear_no_bias(b)
+                return b.reshape(*other_dims, self.c_in)
+
             outputs = torch.empty(
                 (x.shape[0], self.c_in), dtype=x.dtype, device=x.device
             )
@@ -669,21 +780,13 @@ class TriangleAttention(nn.Module):
         Returns:
             [*, I, J, C_in] output tensor
         """
-        if mask is None:
-            # [*, I, J]
-            mask = x.new_ones(
-                x.shape[:-1],
-            )
-
         if not self.starting:
             x = x.transpose(-2, -3)
-            mask = mask.transpose(-1, -2)
+            if mask is not None:
+                mask = mask.transpose(-1, -2)
 
         # [*, I, J, C_in]
         x = self.layer_norm(x)
-
-        # [*, I, 1, 1, J]
-        mask_bias = (self.inf * (mask - 1))[..., :, None, None, :]
 
         # [*, H, I, J]
         triangle_bias = permute_final_dims(self.linear(x), (2, 0, 1))
@@ -691,7 +794,11 @@ class TriangleAttention(nn.Module):
         # [*, 1, H, I, J]
         triangle_bias = triangle_bias.unsqueeze(-4)
 
-        biases = [mask_bias, triangle_bias]
+        biases = [triangle_bias]
+        if mask is not None:
+            # [*, I, 1, 1, J]
+            mask_bias = (self.inf * (mask - 1))[..., :, None, None, :]
+            biases.insert(0, mask_bias)
 
         if chunk_size is not None:
             x = self._chunk(
@@ -741,6 +848,32 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
         self.linear_a_g = LinearX(self.c_z, self.c_hidden, init="gating")
         self.linear_b_p = LinearX(self.c_z, self.c_hidden)
         self.linear_b_g = LinearX(self.c_z, self.c_hidden, init="gating")
+
+    def _project_ab(self, z: torch.Tensor, mask: Optional[torch.Tensor]):
+        if USE_TRITON_TRI_MUL_GATE and HAS_TRITON:
+            a_g = self.linear_a_g(z)
+            a_p = self.linear_a_p(z)
+            b_g = self.linear_b_g(z)
+            b_p = self.linear_b_p(z)
+
+            fused = _triton_tri_mul_gate_pair(a_p, a_g, b_p, b_g, mask)
+            if fused is not None:
+                return fused
+
+            a = self.sigmoid(a_g)
+            a = a * a_p
+            b = self.sigmoid(b_g)
+            b = b * b_p
+        else:
+            a = self.sigmoid(self.linear_a_g(z))
+            a = a * self.linear_a_p(z)
+            b = self.sigmoid(self.linear_b_g(z))
+            b = b * self.linear_b_p(z)
+
+        if mask is not None:
+            a = mask * a
+            b = mask * b
+        return a, b
 
     def _inference_forward(
         self,
@@ -1039,26 +1172,20 @@ class TriangleMultiplicativeUpdate(BaseTriangleMultiplicativeUpdate):
             )
             return x
 
-        if mask is None:
-            mask = z.new_ones(z.shape[:-1])
-
-        mask = mask.unsqueeze(-1)
+        if mask is not None:
+            mask = mask.unsqueeze(-1)
 
         z = self.layer_norm_in(z)
-        a = mask
-        a = a * self.sigmoid(self.linear_a_g(z))
-        a = a * self.linear_a_p(z)
-        b = mask
-        b = b * self.sigmoid(self.linear_b_g(z))
-        b = b * self.linear_b_p(z)
+        a, b = self._project_ab(z, mask)
 
         # Prevents overflow of torch.matmul in combine projections in
         # reduced-precision modes
-        a_std = a.std()
-        b_std = b.std()
-        if is_fp16_enabled() and a_std != 0.0 and b_std != 0.0:
-            a = a / a.std()
-            b = b / b.std()
+        if is_fp16_enabled():
+            a_std = a.std()
+            b_std = b.std()
+            if a_std != 0.0 and b_std != 0.0:
+                a = a / a_std
+                b = b / b_std
 
         if is_fp16_enabled():
             with torch.cuda.amp.autocast(enabled=False):

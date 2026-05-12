@@ -61,7 +61,7 @@ class IPABlock(nn.Module):
         node_embed = node_embed * node_mask[..., None]
         rigid_update = self.trunk[f'bb_update'](
             node_embed * node_mask[..., None])
-        curr_rigids = curr_rigids.compose_q_update_vec(
+        curr_rigids = curr_rigids.compose_q_update_vec_rotmat(
             rigid_update, (node_mask * diffuse_mask)[..., None])
         if not self._last_block:
             edge_embed = self.trunk[f'edge_transition'](

@@ -5,6 +5,12 @@ from data import utils as du
 from scipy.spatial.transform import Rotation
 from data import all_atom
 import copy
+import os
+
+
+USE_CUDA_GRAPH_MODEL = os.environ.get("PPIFLOW_USE_CUDA_GRAPH_MODEL", "1") == "1"
+RETURN_FULL_ATOM37_TRAJ = os.environ.get("PPIFLOW_RETURN_FULL_ATOM37_TRAJ", "0") == "1"
+PRECOMPUTE_EDGE_MOTIF = os.environ.get("PPIFLOW_PRECOMPUTE_EDGE_MOTIF", "1") == "1"
 
 
 def _centered_gaussian(num_batch, num_res, device):
@@ -36,6 +42,137 @@ class Interpolant:
         self._trans_cfg = cfg.trans
         self._sample_cfg = cfg.sampling
         self._igso3 = None
+        self._model_cuda_graph_cache = {}
+
+    def _cuda_graph_model_key(self, batch):
+        tensor_items = []
+        for key, value in sorted(batch.items()):
+            if torch.is_tensor(value):
+                tensor_items.append(
+                    (
+                        key,
+                        value.device,
+                        value.dtype,
+                        tuple(value.shape),
+                        tuple(value.stride()),
+                    )
+                )
+            else:
+                tensor_items.append((key, type(value), value))
+        return tuple(tensor_items)
+
+    def _cuda_graph_tensor_token(self, value):
+        if value.is_inference():
+            version = None
+        else:
+            version = value._version
+        return (
+            id(value),
+            value.data_ptr(),
+            version,
+        )
+
+    def _clone_batch_for_cuda_graph(self, batch):
+        return {
+            k: v.detach().clone() if torch.is_tensor(v) else copy.deepcopy(v)
+            for k, v in batch.items()
+        }
+
+    def _batch_tensor_tokens(self, batch):
+        return {
+            key: self._cuda_graph_tensor_token(value)
+            for key, value in batch.items()
+            if torch.is_tensor(value)
+        }
+
+    def _copy_batch_to_static(self, cache_entry, batch):
+        static_batch = cache_entry["batch"]
+        source_tokens = cache_entry["source_tokens"]
+        for key, static_value in static_batch.items():
+            value = batch[key]
+            if torch.is_tensor(static_value):
+                token = self._cuda_graph_tensor_token(value)
+                if source_tokens.get(key) == token:
+                    continue
+                static_value.copy_(value)
+                source_tokens[key] = token
+
+    def _capture_model_cuda_graph(self, model, batch, key):
+        static_batch = self._clone_batch_for_cuda_graph(batch)
+        device = next(v.device for v in static_batch.values() if torch.is_tensor(v))
+
+        side_stream = torch.cuda.Stream(device=device)
+        side_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(side_stream):
+            with torch.no_grad():
+                for _ in range(3):
+                    static_out = model(static_batch)
+        torch.cuda.current_stream(device).wait_stream(side_stream)
+        torch.cuda.synchronize(device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            with torch.no_grad():
+                static_out = model(static_batch)
+        torch.cuda.synchronize(device)
+
+        cache_entry = {
+            "graph": graph,
+            "batch": static_batch,
+            "out": static_out,
+            "source_tokens": self._batch_tensor_tokens(batch),
+        }
+        self._model_cuda_graph_cache[key] = cache_entry
+        return cache_entry
+
+    def _model_forward(self, model, batch):
+        if (
+            not USE_CUDA_GRAPH_MODEL
+            or torch.is_grad_enabled()
+            or not torch.cuda.is_available()
+        ):
+            with torch.no_grad():
+                return model(batch)
+
+        tensor_values = [v for v in batch.values() if torch.is_tensor(v)]
+        if not tensor_values or not all(v.is_cuda for v in tensor_values):
+            with torch.no_grad():
+                return model(batch)
+
+        key = self._cuda_graph_model_key(batch)
+        cache_entry = self._model_cuda_graph_cache.get(key)
+        if cache_entry is None:
+            cache_entry = self._capture_model_cuda_graph(model, batch, key)
+
+        self._copy_batch_to_static(cache_entry, batch)
+        cache_entry["graph"].replay()
+        return cache_entry["out"]
+
+    def _maybe_precompute_edge_motif(self, model, batch):
+        if not PRECOMPUTE_EDGE_MOTIF:
+            return
+        edge_motif_net = getattr(model, "edge_motif_net", None)
+        if edge_motif_net is None:
+            return
+        if batch.get("trans_1") is None or batch.get("chain_idx") is None:
+            return
+
+        motif_groups_mask = batch.get("motif_groups_mask")
+        if motif_groups_mask is None:
+            binder_motif_mask = batch.get("binder_motif_mask")
+            if binder_motif_mask is None:
+                return
+            motif_groups_mask = (
+                binder_motif_mask[:, None, :] * binder_motif_mask[:, :, None]
+            )
+
+        with torch.no_grad():
+            batch["edge_motif_embed"] = edge_motif_net(
+                batch["trans_1"],
+                batch["trans_1"],
+                motif_groups_mask,
+                batch["chain_idx"],
+            )
 
     @property
     def igso3(self):
@@ -260,7 +397,6 @@ class Interpolant:
         t_1 = ts[0]
 
         prot_traj = [(trans_0, rotmats_0)]
-        clean_traj = []
         for i, t_2 in enumerate(ts[1:]):
             # Run model.
             trans_t_1, rotmats_t_1 = prot_traj[-1]
@@ -281,15 +417,11 @@ class Interpolant:
             batch['r3_t'] = batch['t']
             d_t = t_2 - t_1
 
-            with torch.no_grad():
-                model_out = model(batch)
+            model_out = self._model_forward(model, batch)
 
             # Process model output.
             pred_trans_1 = model_out['pred_trans']
             pred_rotmats_1 = model_out['pred_rotmats']
-            clean_traj.append(
-                (pred_trans_1.detach().cpu(), pred_rotmats_1.detach().cpu())
-            )
             if self._cfg.self_condition:
                 if motif_or_target:
                     mask = batch['pos_fixed_mask'] if 'pos_fixed_mask' in batch else batch['diffuse_mask'] # multimotif: just fixed target pos, #else: fixed target+motif pos
@@ -330,13 +462,9 @@ class Interpolant:
                 raise ValueError('Must provide rotmats_1 if not corrupting.')
             batch['rotmats_t'] = rotmats_1
         batch['t'] = torch.ones((num_batch, 1), device=self._device) * t_1
-        with torch.no_grad():
-            model_out = model(batch)
+        model_out = self._model_forward(model, batch)
         pred_trans_1 = model_out['pred_trans']
         pred_rotmats_1 = model_out['pred_rotmats']
-        clean_traj.append(
-            (pred_trans_1.detach().cpu(), pred_rotmats_1.detach().cpu())
-        )
 
         if trans_1 is not None and rotmats_1 is not None:
             mask = batch['pos_fixed_mask'] if 'pos_fixed_mask' in batch else batch['diffuse_mask']
@@ -347,7 +475,6 @@ class Interpolant:
 
         # Convert trajectories to atom37.
         atom37_traj = all_atom.transrot_to_atom37(prot_traj, res_mask)
-        # clean_atom37_traj = all_atom.transrot_to_atom37(clean_traj, res_mask)
 
         out_batch = {'pred_trans': pred_trans_1, 'pred_rotmats': pred_rotmats_1, 'rotmats_t': batch['rotmats_t'], 'pred_aatype': model_out['pred_aatype']}
 
@@ -404,6 +531,8 @@ class Interpolant:
         if pos_fixed_mask is not None:
             batch['pos_fixed_mask'] = pos_fixed_mask
 
+        self._maybe_precompute_edge_motif(model, batch)
+
         pos_fixed_mask = batch['pos_fixed_mask']    # 1: framework, cdr; 0: antigen
         rotmats_0 = _rots_diffuse_mask(rotmats_0, rotmats_1, pos_fixed_mask)
         trans_0 = _trans_diffuse_mask(trans_0, trans_1, pos_fixed_mask)
@@ -416,11 +545,11 @@ class Interpolant:
         ts = torch.linspace(self._cfg.min_t, 1.0, num_timesteps)
         t_1 = ts[0]
 
-        prot_traj = [(trans_0, rotmats_0)]
-        clean_traj = []
+        if RETURN_FULL_ATOM37_TRAJ:
+            prot_traj = [(trans_0, rotmats_0)]
+        trans_t_1, rotmats_t_1 = trans_0, rotmats_0
         for i, t_2 in enumerate(ts[1:]):
             # Run model.
-            trans_t_1, rotmats_t_1 = prot_traj[-1]
             batch['trans_t'] = trans_t_1
             batch['rotmats_t'] = rotmats_t_1
 
@@ -429,15 +558,11 @@ class Interpolant:
             batch['r3_t'] = batch['t']
             d_t = t_2 - t_1
 
-            with torch.no_grad():
-                model_out = model(batch)
+            model_out = self._model_forward(model, batch)
 
             # Process model output.
             pred_trans_1 = model_out['pred_trans']
             pred_rotmats_1 = model_out['pred_rotmats']
-            clean_traj.append(
-                (pred_trans_1.detach().cpu(), pred_rotmats_1.detach().cpu())
-            )
             if self._cfg.self_condition:
                 pos_fixed_mask = batch['pos_fixed_mask']
                 batch['trans_sc'] = (pred_trans_1 * pos_fixed_mask[..., None] + trans_1 * (1 - pos_fixed_mask[..., None]))
@@ -450,33 +575,34 @@ class Interpolant:
             trans_t_2 = _trans_diffuse_mask(trans_t_2, trans_1, pos_fixed_mask)
             rotmats_t_2 = _rots_diffuse_mask(rotmats_t_2, rotmats_1, pos_fixed_mask)
 
-            prot_traj.append((trans_t_2, rotmats_t_2))
+            if RETURN_FULL_ATOM37_TRAJ:
+                prot_traj.append((trans_t_2, rotmats_t_2))
+            trans_t_1, rotmats_t_1 = trans_t_2, rotmats_t_2
             t_1 = t_2
 
         # We only integrated to min_t, so need to make a final step
         t_1 = ts[-1]
-        trans_t_1, rotmats_t_1 = prot_traj[-1]
         batch['trans_t'] = trans_t_1
         batch['rotmats_t'] = rotmats_t_1
         batch['t'] = torch.ones((num_batch, 1), device=self._device) * t_1
-        with torch.no_grad():
-            model_out = model(batch)
+        model_out = self._model_forward(model, batch)
         pred_trans_1 = model_out['pred_trans']
         pred_rotmats_1 = model_out['pred_rotmats']
-        clean_traj.append(
-            (pred_trans_1.detach().cpu(), pred_rotmats_1.detach().cpu())
-        )
 
         if trans_1 is not None and rotmats_1 is not None:
             pos_fixed_mask = batch['pos_fixed_mask']
             pred_trans_1 = _trans_diffuse_mask(pred_trans_1, trans_1, pos_fixed_mask)
             pred_rotmats_1 = _rots_diffuse_mask(pred_rotmats_1, rotmats_1, pos_fixed_mask)
 
-        prot_traj.append((pred_trans_1, pred_rotmats_1))
+        if RETURN_FULL_ATOM37_TRAJ:
+            prot_traj.append((pred_trans_1, pred_rotmats_1))
 
-        # Convert trajectories to atom37.
-        atom37_traj = all_atom.transrot_to_atom37(prot_traj, res_mask)
-        # clean_atom37_traj = all_atom.transrot_to_atom37(clean_traj, res_mask)
+        if RETURN_FULL_ATOM37_TRAJ:
+            atom37_traj = all_atom.transrot_to_atom37(prot_traj, res_mask)
+        else:
+            atom37_traj = all_atom.transrot_to_atom37(
+                [(pred_trans_1, pred_rotmats_1)], res_mask
+            )
 
         out_batch = {'pred_trans': pred_trans_1, 'pred_rotmats': pred_rotmats_1, 'rotmats_t': batch['rotmats_t'], 'pred_aatype': model_out['pred_aatype']}
 

@@ -15,6 +15,7 @@
 
 """Modified code of Openfold's IPA."""
 
+import os
 import numpy as np
 import torch
 import math
@@ -25,6 +26,18 @@ from typing import Optional, Callable, List, Sequence
 from core.utils.rigid_utils import Rigid
 from data import all_atom
 
+try:
+    import triton
+    import triton.language as tl
+    HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    HAS_TRITON = False
+
+
+USE_TRITON_IPA = os.environ.get("PPIFLOW_USE_TRITON_IPA", "1") == "1"
+
 
 def permute_final_dims(tensor: torch.Tensor, inds: List[int]):
     zero_index = -1 * len(inds)
@@ -34,6 +47,162 @@ def permute_final_dims(tensor: torch.Tensor, inds: List[int]):
 
 def flatten_final_dims(t: torch.Tensor, no_dims: int):
     return t.reshape(t.shape[:-no_dims] + (-1,))
+
+
+def reshape_point_projection(
+    points: torch.Tensor,
+    no_heads: int,
+    no_points: int,
+) -> torch.Tensor:
+    points = points.view(points.shape[:-1] + (3, no_heads, no_points))
+    return torch.movedim(points, -3, -1)
+
+
+def apply_rigid_to_points(r: Rigid, points: torch.Tensor) -> torch.Tensor:
+    rot_mats = r.get_rots().get_rot_mats()
+    trans = r.get_trans()
+    extra_dims = points.dim() - len(r.shape) - 1
+    rot_mats = rot_mats.view(rot_mats.shape[:-2] + (1,) * extra_dims + rot_mats.shape[-2:])
+    trans = trans.view(trans.shape[:-1] + (1,) * extra_dims + trans.shape[-1:])
+    return torch.matmul(rot_mats, points.unsqueeze(-1)).squeeze(-1) + trans
+
+
+if HAS_TRITON:
+    @triton.jit
+    def _project_points_global_kernel(
+        q_raw,
+        kv_raw,
+        rot_mats,
+        trans,
+        q_out,
+        kv_out,
+        total_points: tl.constexpr,
+        n_res: tl.constexpr,
+        no_heads: tl.constexpr,
+        no_qk_points: tl.constexpr,
+        no_kv_points: tl.constexpr,
+        block_size: tl.constexpr,
+    ):
+        offsets = tl.program_id(0) * block_size + tl.arange(0, block_size)
+        mask = offsets < total_points
+        total_points_per_head = no_qk_points + no_kv_points
+        p_all = offsets % total_points_per_head
+        h = (offsets // total_points_per_head) % no_heads
+        n = (offsets // (total_points_per_head * no_heads)) % n_res
+        b = offsets // (total_points_per_head * no_heads * n_res)
+
+        is_q = p_all < no_qk_points
+        q_p = p_all
+        kv_p = p_all - no_qk_points
+        q_last = no_heads * no_qk_points * 3
+        kv_last = no_heads * no_kv_points * 3
+
+        q_base = (b * n_res + n) * q_last + h * no_qk_points + q_p
+        kv_base = (b * n_res + n) * kv_last + h * no_kv_points + kv_p
+        q_coord_stride = no_heads * no_qk_points
+        kv_coord_stride = no_heads * no_kv_points
+
+        x_q = tl.load(q_raw + q_base, mask & is_q, other=0.0)
+        y_q = tl.load(q_raw + q_base + q_coord_stride, mask & is_q, other=0.0)
+        z_q = tl.load(q_raw + q_base + 2 * q_coord_stride, mask & is_q, other=0.0)
+        x_kv = tl.load(kv_raw + kv_base, mask & ~is_q, other=0.0)
+        y_kv = tl.load(kv_raw + kv_base + kv_coord_stride, mask & ~is_q, other=0.0)
+        z_kv = tl.load(kv_raw + kv_base + 2 * kv_coord_stride, mask & ~is_q, other=0.0)
+
+        x = tl.where(is_q, x_q, x_kv)
+        y = tl.where(is_q, y_q, y_kv)
+        z = tl.where(is_q, z_q, z_kv)
+
+        rigid_base = (b * n_res + n) * 9
+        tx_base = (b * n_res + n) * 3
+        out_x = (
+            tl.load(rot_mats + rigid_base + 0) * x
+            + tl.load(rot_mats + rigid_base + 1) * y
+            + tl.load(rot_mats + rigid_base + 2) * z
+            + tl.load(trans + tx_base + 0)
+        )
+        out_y = (
+            tl.load(rot_mats + rigid_base + 3) * x
+            + tl.load(rot_mats + rigid_base + 4) * y
+            + tl.load(rot_mats + rigid_base + 5) * z
+            + tl.load(trans + tx_base + 1)
+        )
+        out_z = (
+            tl.load(rot_mats + rigid_base + 6) * x
+            + tl.load(rot_mats + rigid_base + 7) * y
+            + tl.load(rot_mats + rigid_base + 8) * z
+            + tl.load(trans + tx_base + 2)
+        )
+
+        q_out_base = (((b * n_res + n) * no_heads + h) * no_qk_points + q_p) * 3
+        kv_out_base = (((b * n_res + n) * no_heads + h) * no_kv_points + kv_p) * 3
+        tl.store(q_out + q_out_base, out_x, mask & is_q)
+        tl.store(q_out + q_out_base + 1, out_y, mask & is_q)
+        tl.store(q_out + q_out_base + 2, out_z, mask & is_q)
+        tl.store(kv_out + kv_out_base, out_x, mask & ~is_q)
+        tl.store(kv_out + kv_out_base + 1, out_y, mask & ~is_q)
+        tl.store(kv_out + kv_out_base + 2, out_z, mask & ~is_q)
+
+
+def project_points_global(
+    q_raw: torch.Tensor,
+    kv_raw: torch.Tensor,
+    r: Rigid,
+    no_heads: int,
+    no_qk_points: int,
+    no_v_points: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    no_kv_points = no_qk_points + no_v_points
+    if (
+        not USE_TRITON_IPA
+        or not HAS_TRITON
+        or not q_raw.is_cuda
+        or torch.is_grad_enabled()
+    ):
+        q_pts = reshape_point_projection(q_raw, no_heads, no_qk_points)
+        q_pts = apply_rigid_to_points(r, q_pts)
+        kv_pts = reshape_point_projection(kv_raw, no_heads, no_kv_points)
+        kv_pts = apply_rigid_to_points(r, kv_pts)
+        return q_pts, kv_pts
+
+    leading_shape = q_raw.shape[:-2]
+    n_res = q_raw.shape[-2]
+    batch_size = 1
+    for dim in leading_shape:
+        batch_size *= dim
+
+    q_raw = q_raw.contiguous().view(batch_size, n_res, -1)
+    kv_raw = kv_raw.contiguous().view(batch_size, n_res, -1)
+    rot_mats = r.get_rots().get_rot_mats().contiguous().view(batch_size, n_res, 3, 3)
+    trans = r.get_trans().contiguous().view(batch_size, n_res, 3)
+    q_out = torch.empty(
+        leading_shape + (n_res, no_heads, no_qk_points, 3),
+        dtype=q_raw.dtype,
+        device=q_raw.device,
+    )
+    kv_out = torch.empty(
+        leading_shape + (n_res, no_heads, no_kv_points, 3),
+        dtype=kv_raw.dtype,
+        device=kv_raw.device,
+    )
+    block_size = 256
+    total_points = batch_size * n_res * no_heads * (no_qk_points + no_kv_points)
+    grid = (triton.cdiv(total_points, block_size),)
+    _project_points_global_kernel[grid](
+        q_raw,
+        kv_raw,
+        rot_mats,
+        trans,
+        q_out,
+        kv_out,
+        total_points,
+        n_res,
+        no_heads,
+        no_qk_points,
+        no_kv_points,
+        block_size,
+    )
+    return q_out, kv_out
 
 
 def ipa_point_weights_init_(weights):
@@ -321,8 +490,8 @@ class EdgeTransition(nn.Module):
         node_embed = self.initial_embed(node_embed)
         batch_size, num_res, _ = node_embed.shape
         edge_bias = torch.cat([
-            torch.tile(node_embed[:, :, None, :], (1, 1, num_res, 1)),
-            torch.tile(node_embed[:, None, :, :], (1, num_res, 1, 1)),
+            node_embed[:, :, None, :].expand(-1, -1, num_res, -1),
+            node_embed[:, None, :, :].expand(-1, num_res, -1, -1),
         ], axis=-1)
         edge_embed = torch.cat(
             [edge_embed, edge_bias], axis=-1).reshape(
@@ -404,6 +573,79 @@ class InvariantPointAttention(nn.Module):
 
         self.softmax = nn.Softmax(dim=-1)
         self.softplus = nn.Softplus()
+        self._fused_projection_weight = None
+        self._fused_projection_bias = None
+        self._fused_projection_key = None
+
+    def _can_fuse_projections(self, s: torch.Tensor) -> bool:
+        if os.environ.get("PPIFLOW_FUSE_IPA_PROJECTIONS", "0") != "1":
+            return False
+        if self.training or torch.is_grad_enabled() or not s.is_cuda:
+            return False
+        if s.dtype is torch.bfloat16:
+            return False
+        weight_dtype = self.linear_q.weight.dtype
+        if s.dtype != weight_dtype:
+            return False
+        layers = (
+            self.linear_q,
+            self.linear_kv,
+            self.linear_q_points,
+            self.linear_kv_points,
+        )
+        return all(layer.weight.dtype == weight_dtype for layer in layers)
+
+    def _get_fused_projection_params(
+        self,
+        s: torch.Tensor,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        layers = (
+            self.linear_q,
+            self.linear_kv,
+            self.linear_q_points,
+            self.linear_kv_points,
+        )
+        key = (
+            s.device,
+            s.dtype,
+            *((layer.weight.data_ptr(), layer.weight._version) for layer in layers),
+            *((None if layer.bias is None else layer.bias.data_ptr(), None if layer.bias is None else layer.bias._version) for layer in layers),
+        )
+        if self._fused_projection_key == key:
+            return self._fused_projection_weight, self._fused_projection_bias
+        if s.is_cuda and torch.cuda.is_current_stream_capturing():
+            return None
+
+        self._fused_projection_weight = torch.cat(
+            [layer.weight for layer in layers],
+            dim=0,
+        ).contiguous()
+        if all(layer.bias is not None for layer in layers):
+            self._fused_projection_bias = torch.cat(
+                [layer.bias for layer in layers],
+                dim=0,
+            ).contiguous()
+        else:
+            self._fused_projection_bias = None
+        self._fused_projection_key = key
+        return self._fused_projection_weight, self._fused_projection_bias
+
+    def _fused_projections(
+        self,
+        s: torch.Tensor,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        if not self._can_fuse_projections(s):
+            return None
+        params = self._get_fused_projection_params(s)
+        if params is None:
+            return None
+
+        weight, bias = params
+        proj = F.linear(s, weight, bias)
+        hc = self.c_hidden * self.no_heads
+        hpq = self.no_heads * self.no_qk_points * 3
+        hpkv = self.no_heads * (self.no_qk_points + self.no_v_points) * 3
+        return torch.split(proj, [hc, 2 * hc, hpq, hpkv], dim=-1)
 
     def forward(
         self,
@@ -436,8 +678,14 @@ class InvariantPointAttention(nn.Module):
         # Generate scalar and point activations
         #######################################
         # [*, N_res, H * C_hidden]
-        q = self.linear_q(s)
-        kv = self.linear_kv(s)
+        fused_projections = self._fused_projections(s)
+        if fused_projections is None:
+            q = self.linear_q(s)
+            kv = self.linear_kv(s)
+            q_pts = self.linear_q_points(s)
+            kv_pts = self.linear_kv_points(s)
+        else:
+            q, kv, q_pts, kv_pts = fused_projections
 
         # [*, N_res, H, C_hidden]
         q = q.view(q.shape[:-1] + (self.no_heads, -1))#torch.Size([1, N, 128])-->torch.Size([1, N, 8, 16])
@@ -448,30 +696,14 @@ class InvariantPointAttention(nn.Module):
         # [*, N_res, H, C_hidden]
         k, v = torch.split(kv, self.c_hidden, dim=-1)#k:torch.Size([1, N, 8, 16]), v:torch.Size([1, N, 8, 16])
 
-        # [*, N_res, H * P_q * 3]
-        q_pts = self.linear_q_points(s)
-
-        # This is kind of clunky, but it's how the original does it
-        # [*, N_res, H * P_q, 3]
-        q_pts = torch.split(q_pts, q_pts.shape[-1] // 3, dim=-1)
-        q_pts = torch.stack(q_pts, dim=-1)#torch.Size([1, 596, 192])-->torch.Size([1, N, 64, 3])
-        q_pts = r[..., None].apply(q_pts)
-
-        # [*, N_res, H, P_q, 3]
-        q_pts = q_pts.view(
-            q_pts.shape[:-2] + (self.no_heads, self.no_qk_points, 3)
-        )#torch.Size([1, N, 8, 8, 3])
-
-        # [*, N_res, H * (P_q + P_v) * 3]
-        kv_pts = self.linear_kv_points(s)
-
-        # [*, N_res, H * (P_q + P_v), 3]
-        kv_pts = torch.split(kv_pts, kv_pts.shape[-1] // 3, dim=-1)
-        kv_pts = torch.stack(kv_pts, dim=-1)
-        kv_pts = r[..., None].apply(kv_pts)
-
-        # [*, N_res, H, (P_q + P_v), 3]
-        kv_pts = kv_pts.view(kv_pts.shape[:-2] + (self.no_heads, -1, 3))
+        q_pts, kv_pts = project_points_global(
+            q_pts,
+            kv_pts,
+            r,
+            self.no_heads,
+            self.no_qk_points,
+            self.no_v_points,
+        )
 
         # [*, N_res, H, P_q/P_v, 3]
         k_pts, v_pts = torch.split(
@@ -495,28 +727,27 @@ class InvariantPointAttention(nn.Module):
         a *= math.sqrt(1.0 / (3 * self.c_hidden))
         a += (math.sqrt(1.0 / 3) * permute_final_dims(b, (2, 0, 1)))
 
-        # [*, N_res, N_res, H, P_q, 3]
-        pt_displacement = q_pts.unsqueeze(-4) - k_pts.unsqueeze(-5)
-        pt_att = pt_displacement ** 2
-
-        # [*, N_res, N_res, H, P_q]
-        pt_att = sum(torch.unbind(pt_att, dim=-1))
+        q_pts_flat = q_pts.reshape(q_pts.shape[:-2] + (-1,))
+        k_pts_flat = k_pts.reshape(k_pts.shape[:-2] + (-1,))
+        q_norm = torch.sum(q_pts_flat ** 2, dim=-1)
+        k_norm = torch.sum(k_pts_flat ** 2, dim=-1)
+        q_norm = permute_final_dims(q_norm, (1, 0))
+        k_norm = permute_final_dims(k_norm, (1, 0))
+        q_pts_flat = permute_final_dims(q_pts_flat, (1, 0, 2))
+        k_pts_flat = permute_final_dims(k_pts_flat, (1, 2, 0))
+        pt_att = torch.matmul(q_pts_flat, k_pts_flat)
         head_weights = self.softplus(self.head_weights).view(
-            *((1,) * len(pt_att.shape[:-2]) + (-1, 1))
+            *((1,) * len(pt_att.shape[:-3]) + (-1, 1, 1))
         )
         head_weights = head_weights * math.sqrt(
             1.0 / (3 * (self.no_qk_points * 9.0 / 2))
         )
-        pt_att = pt_att * head_weights
+        pt_att = q_norm[..., :, :, None] + k_norm[..., :, None, :] - 2.0 * pt_att
+        pt_att = pt_att * head_weights * (-0.5)
 
-        # [*, N_res, N_res, H]
-        pt_att = torch.sum(pt_att, dim=-1) * (-0.5)
         # [*, N_res, N_res]
         square_mask = mask.unsqueeze(-1) * mask.unsqueeze(-2)
         square_mask = self.inf * (square_mask - 1)
-
-        # [*, H, N_res, N_res]
-        pt_att = permute_final_dims(pt_att, (2, 0, 1))
         
         a = a + pt_att 
         a = a + square_mask.unsqueeze(-3)
@@ -533,17 +764,14 @@ class InvariantPointAttention(nn.Module):
         # [*, N_res, H * C_hidden]
         o = flatten_final_dims(o, 2)
 
-        # [*, H, 3, N_res, P_v] 
-        o_pt = torch.sum(
-            (
-                a[..., None, :, :, None]
-                * permute_final_dims(v_pts, (1, 3, 0, 2))[..., None, :, :]
-            ),
-            dim=-2,
-        )
+        # [*, H, N_res, P_v * 3]
+        v_pts = permute_final_dims(v_pts, (1, 0, 2, 3))
+        v_pts = flatten_final_dims(v_pts, 2)
+        o_pt = torch.matmul(a, v_pts)
+        o_pt = o_pt.view(o_pt.shape[:-1] + (self.no_v_points, 3))
 
         # [*, N_res, H, P_v, 3]
-        o_pt = permute_final_dims(o_pt, (2, 0, 3, 1))
+        o_pt = permute_final_dims(o_pt, (1, 0, 2, 3))
         o_pt = r[..., None, None].invert_apply(o_pt)
 
         # [*, N_res, H * P_v]
@@ -627,5 +855,3 @@ class BackboneUpdate(nn.Module):
         update = self.linear(s)
 
         return update
-
-

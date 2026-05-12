@@ -29,15 +29,15 @@ class EdgeMotifNet(nn.Module):
 
     def _cross_concat_inter(self, feats_1d_res, feats_1d_pnt, num_batch, num_res, num_pnt):
         return torch.cat([
-            torch.tile(feats_1d_res[:, :, None, :], (1, 1, num_pnt, 1)),
-            torch.tile(feats_1d_pnt[:, None, :, :], (1, num_res, 1, 1)),
+            feats_1d_res[:, :, None, :].expand(-1, -1, num_pnt, -1),
+            feats_1d_pnt[:, None, :, :].expand(-1, num_res, -1, -1),
         ], dim=-1).float().reshape([num_batch, num_res, num_pnt, -1])
 
 
     def _cross_concat(self, feats_1d, num_batch, num_res):
         return torch.cat([
-            torch.tile(feats_1d[:, :, None, :], (1, 1, num_res, 1)),
-            torch.tile(feats_1d[:, None, :, :], (1, num_res, 1, 1)),
+            feats_1d[:, :, None, :].expand(-1, -1, num_res, -1),
+            feats_1d[:, None, :, :].expand(-1, num_res, -1, -1),
         ], dim=-1).float().reshape([num_batch, num_res, num_res, -1])
 
     def _pairwise_directions(self, coords, eps=1e-8):

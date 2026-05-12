@@ -48,6 +48,15 @@ import torch
 import torch.nn as nn
 from scipy.stats import truncnorm
 
+try:
+    import triton
+    import triton.language as tl
+    HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    HAS_TRITON = False
+
 from core.utils.checkpointing import get_checkpoint_fn, deepspeed_is_installed
 from core.utils.precision_utils import is_fp16_enabled
 from core.utils.tensor_utils import (
@@ -57,6 +66,7 @@ from core.utils.tensor_utils import (
 
 DEFAULT_LMA_Q_CHUNK_SIZE = 1024
 DEFAULT_LMA_KV_CHUNK_SIZE = 4096
+USE_TRITON_TRI_ATTENTION = os.environ.get("PPIFLOW_USE_TRITON_TRI_ATTENTION", "0") == "1"
 
 
 def _prod(nums):
@@ -64,6 +74,16 @@ def _prod(nums):
     for n in nums:
         out = out * n
     return out
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
 
 
 def _calculate_fan(linear_weight_shape, fan="fan_in"):
@@ -289,6 +309,234 @@ def softmax_no_cast(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
     return s
 
 
+if HAS_TRITON:
+    @triton.jit
+    def _triangle_attention_kernel(
+        q,
+        k,
+        v,
+        bias,
+        out,
+        total_rows: tl.constexpr,
+        num_heads: tl.constexpr,
+        q_len: tl.constexpr,
+        k_len: tl.constexpr,
+        c_hidden: tl.constexpr,
+        q_stride_b,
+        q_stride_i,
+        q_stride_h,
+        q_stride_q,
+        q_stride_d,
+        k_stride_b,
+        k_stride_i,
+        k_stride_h,
+        k_stride_k,
+        k_stride_d,
+        v_stride_b,
+        v_stride_i,
+        v_stride_h,
+        v_stride_k,
+        v_stride_d,
+        b_stride_b,
+        b_stride_h,
+        b_stride_q,
+        b_stride_k,
+        o_stride_b,
+        o_stride_i,
+        o_stride_h,
+        o_stride_q,
+        o_stride_d,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bih = tl.program_id(1)
+
+        h = pid_bih % num_heads
+        tmp = pid_bih // num_heads
+        row_i = tmp % total_rows
+        batch = tmp // total_rows
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, BLOCK_D)
+
+        q_ptrs = (
+            q
+            + batch * q_stride_b
+            + row_i * q_stride_i
+            + h * q_stride_h
+            + offs_m[:, None] * q_stride_q
+            + offs_d[None, :] * q_stride_d
+        )
+        q_mask = (offs_m[:, None] < q_len) & (offs_d[None, :] < c_hidden)
+        q_tile = tl.load(q_ptrs, mask=q_mask, other=0.0)
+
+        m_i = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+        l_i = tl.full((BLOCK_M,), 0.0, tl.float32)
+        acc = tl.zeros((BLOCK_M, BLOCK_D), tl.float32)
+
+        for start_n in range(0, k_len, BLOCK_N):
+            curr_n = start_n + offs_n
+            k_ptrs = (
+                k
+                + batch * k_stride_b
+                + row_i * k_stride_i
+                + h * k_stride_h
+                + curr_n[None, :] * k_stride_k
+                + offs_d[:, None] * k_stride_d
+            )
+            k_tile = tl.load(
+                k_ptrs,
+                mask=(curr_n[None, :] < k_len) & (offs_d[:, None] < c_hidden),
+                other=0.0,
+            )
+            scores = tl.dot(q_tile, k_tile)
+
+            b_ptrs = (
+                bias
+                + batch * b_stride_b
+                + h * b_stride_h
+                + offs_m[:, None] * b_stride_q
+                + curr_n[None, :] * b_stride_k
+            )
+            scores += tl.load(
+                b_ptrs,
+                mask=(offs_m[:, None] < q_len) & (curr_n[None, :] < k_len),
+                other=-float("inf"),
+            )
+            scores = tl.where(curr_n[None, :] < k_len, scores, -float("inf"))
+
+            m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+            p = tl.exp(scores - m_new[:, None])
+            alpha = tl.exp(m_i - m_new)
+
+            v_ptrs = (
+                v
+                + batch * v_stride_b
+                + row_i * v_stride_i
+                + h * v_stride_h
+                + curr_n[:, None] * v_stride_k
+                + offs_d[None, :] * v_stride_d
+            )
+            v_tile = tl.load(
+                v_ptrs,
+                mask=(curr_n[:, None] < k_len) & (offs_d[None, :] < c_hidden),
+                other=0.0,
+            )
+            acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            m_i = m_new
+
+        acc = acc / l_i[:, None]
+        o_ptrs = (
+            out
+            + batch * o_stride_b
+            + row_i * o_stride_i
+            + h * o_stride_h
+            + offs_m[:, None] * o_stride_q
+            + offs_d[None, :] * o_stride_d
+        )
+        tl.store(
+            o_ptrs,
+            acc,
+            mask=(offs_m[:, None] < q_len) & (offs_d[None, :] < c_hidden),
+        )
+
+
+def _can_use_triton_triangle_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    biases: List[torch.Tensor],
+) -> bool:
+    if not USE_TRITON_TRI_ATTENTION or not HAS_TRITON:
+        return False
+    if torch.is_grad_enabled() or not query.is_cuda:
+        return False
+    if query.ndim != 5 or key.ndim != 5 or value.ndim != 5:
+        return False
+    if len(biases) != 1:
+        return False
+    bias = biases[0]
+    if bias.ndim != 5 or not bias.is_cuda:
+        return False
+    if query.shape != key.shape or query.shape != value.shape:
+        return False
+    if query.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if key.dtype != query.dtype or value.dtype != query.dtype or bias.dtype != query.dtype:
+        return False
+    if query.shape[-1] > 64:
+        return False
+    if bias.shape[1] != 1:
+        return False
+    return (
+        bias.shape[0] == query.shape[0]
+        and bias.shape[2] == query.shape[2]
+        and bias.shape[3] == query.shape[3]
+        and bias.shape[4] == key.shape[3]
+    )
+
+
+def _triton_triangle_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor:
+    batch, total_rows, num_heads, q_len, c_hidden = query.shape
+    k_len = key.shape[-2]
+    out = torch.empty_like(query)
+    block_m = _env_int("PPIFLOW_TRI_ATTENTION_BLOCK_M", 16)
+    block_n = _env_int("PPIFLOW_TRI_ATTENTION_BLOCK_N", 16)
+    num_warps = _env_int("PPIFLOW_TRI_ATTENTION_NUM_WARPS", 1)
+    block_d = triton.next_power_of_2(c_hidden)
+    grid = (triton.cdiv(q_len, block_m), batch * total_rows * num_heads)
+    _triangle_attention_kernel[grid](
+        query,
+        key,
+        value,
+        bias,
+        out,
+        total_rows,
+        num_heads,
+        q_len,
+        k_len,
+        c_hidden,
+        query.stride(0),
+        query.stride(1),
+        query.stride(2),
+        query.stride(3),
+        query.stride(4),
+        key.stride(0),
+        key.stride(1),
+        key.stride(2),
+        key.stride(3),
+        key.stride(4),
+        value.stride(0),
+        value.stride(1),
+        value.stride(2),
+        value.stride(3),
+        value.stride(4),
+        bias.stride(0),
+        bias.stride(2),
+        bias.stride(3),
+        bias.stride(4),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+        out.stride(4),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_D=block_d,
+        num_warps=num_warps,
+    )
+    return out
+
+
 # @torch.jit.script
 def _attention(
     query: torch.Tensor,
@@ -296,6 +544,9 @@ def _attention(
     value: torch.Tensor,
     biases: List[torch.Tensor],
 ) -> torch.Tensor:
+    if _can_use_triton_triangle_attention(query, key, value, biases):
+        return _triton_triangle_attention(query, key, value, biases[0])
+
     # [*, H, C_hidden, K]
     key = permute_final_dims(key, (1, 0))
 
@@ -437,14 +688,128 @@ class Attention(nn.Module):
             )
 
         self.sigmoid = nn.Sigmoid()
+        self._fused_qkv_weight = None
+        self._fused_qkv_weight_key = None
+        self._fused_qkvg_weight = None
+        self._fused_qkvg_weight_key = None
+
+    def _can_fuse_qkv(self, q_x: torch.Tensor, kv_x: torch.Tensor) -> bool:
+        if os.environ.get("PPIFLOW_FUSE_ATTENTION_QKV", "1") != "1":
+            return False
+        if self.training or q_x is not kv_x:
+            return False
+        if self.linear_q.bias is not None or self.linear_k.bias is not None:
+            return False
+        if self.linear_v.bias is not None:
+            return False
+        if self.linear_q.precision is not None:
+            return False
+        if self.linear_k.precision is not None or self.linear_v.precision is not None:
+            return False
+        if q_x.dtype is torch.bfloat16:
+            return False
+        weight_dtype = self.linear_q.weight.dtype
+        if q_x.dtype != weight_dtype:
+            return False
+        return True
+
+    def _can_fuse_qkvg(self, q_x: torch.Tensor, kv_x: torch.Tensor) -> bool:
+        if os.environ.get("PPIFLOW_FUSE_ATTENTION_QKVG", "0") != "1":
+            return False
+        if self.linear_g is None:
+            return False
+        if not self._can_fuse_qkv(q_x, kv_x):
+            return False
+        if self.linear_g.precision is not None:
+            return False
+        if self.linear_g.weight.dtype != self.linear_q.weight.dtype:
+            return False
+        return True
+
+    def _get_fused_qkv_weight(self, q_x: torch.Tensor) -> Optional[torch.Tensor]:
+        key = (
+            q_x.device,
+            q_x.dtype,
+            self.linear_q.weight.data_ptr(),
+            self.linear_k.weight.data_ptr(),
+            self.linear_v.weight.data_ptr(),
+            self.linear_q.weight._version,
+            self.linear_k.weight._version,
+            self.linear_v.weight._version,
+        )
+        if self._fused_qkv_weight_key == key:
+            return self._fused_qkv_weight
+        if q_x.is_cuda and torch.cuda.is_current_stream_capturing():
+            return None
+
+        self._fused_qkv_weight = torch.cat(
+            (
+                self.linear_q.weight,
+                self.linear_k.weight,
+                self.linear_v.weight,
+            ),
+            dim=0,
+        ).contiguous()
+        self._fused_qkv_weight_key = key
+        return self._fused_qkv_weight
+
+    def _get_fused_qkvg_weight(self, q_x: torch.Tensor) -> Optional[torch.Tensor]:
+        key = (
+            q_x.device,
+            q_x.dtype,
+            self.linear_q.weight.data_ptr(),
+            self.linear_k.weight.data_ptr(),
+            self.linear_v.weight.data_ptr(),
+            self.linear_g.weight.data_ptr(),
+            self.linear_q.weight._version,
+            self.linear_k.weight._version,
+            self.linear_v.weight._version,
+            self.linear_g.weight._version,
+        )
+        if self._fused_qkvg_weight_key == key:
+            return self._fused_qkvg_weight
+        if q_x.is_cuda and torch.cuda.is_current_stream_capturing():
+            return None
+
+        self._fused_qkvg_weight = torch.cat(
+            (
+                self.linear_q.weight,
+                self.linear_k.weight,
+                self.linear_v.weight,
+                self.linear_g.weight,
+            ),
+            dim=0,
+        ).contiguous()
+        self._fused_qkvg_weight_key = key
+        return self._fused_qkvg_weight
 
     def _prep_qkv(
         self, q_x: torch.Tensor, kv_x: torch.Tensor, apply_scale: bool = True
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         # [*, Q/K/V, H * C_hidden]
-        q = self.linear_q(q_x)
-        k = self.linear_k(kv_x)
-        v = self.linear_v(kv_x)
+        g = None
+        if self._can_fuse_qkvg(q_x, kv_x):
+            qkvg_weight = self._get_fused_qkvg_weight(q_x)
+        else:
+            qkvg_weight = None
+
+        if qkvg_weight is not None:
+            qkvg = nn.functional.linear(q_x, qkvg_weight)
+            q, k, v, g = qkvg.chunk(4, dim=-1)
+            if self.linear_g.bias is not None:
+                g = g + self.linear_g.bias
+        elif self._can_fuse_qkv(q_x, kv_x):
+            qkv_weight = self._get_fused_qkv_weight(q_x)
+        else:
+            qkv_weight = None
+
+        if qkvg_weight is None and qkv_weight is not None:
+            qkv = nn.functional.linear(q_x, qkv_weight)
+            q, k, v = qkv.chunk(3, dim=-1)
+        elif qkvg_weight is None:
+            q = self.linear_q(q_x)
+            k = self.linear_k(kv_x)
+            v = self.linear_v(kv_x)
 
         # [*, Q/K, H, C_hidden]
         q = q.view(q.shape[:-1] + (self.no_heads, -1))
@@ -459,11 +824,18 @@ class Attention(nn.Module):
         if apply_scale:
             q /= math.sqrt(self.c_hidden)
 
-        return q, k, v
+        return q, k, v, g
 
-    def _wrap_up(self, o: torch.Tensor, q_x: torch.Tensor) -> torch.Tensor:
+    def _wrap_up(
+        self,
+        o: torch.Tensor,
+        q_x: torch.Tensor,
+        g: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         if self.linear_g is not None:
-            g = self.sigmoid(self.linear_g(q_x))
+            if g is None:
+                g = self.linear_g(q_x)
+            g = self.sigmoid(g)
 
             # [*, Q, H, C_hidden]
             g = g.view(g.shape[:-1] + (self.no_heads, -1))
@@ -543,7 +915,9 @@ class Attention(nn.Module):
             biases = []
 
         # DeepSpeed attention kernel applies scaling internally
-        q, k, v = self._prep_qkv(q_x, kv_x, apply_scale=not use_deepspeed_evo_attention)
+        q, k, v, g = self._prep_qkv(
+            q_x, kv_x, apply_scale=not use_deepspeed_evo_attention
+        )
 
         if is_fp16_enabled():
             use_memory_efficient_kernel = False
@@ -570,7 +944,7 @@ class Attention(nn.Module):
             o = _attention(q, k, v, biases)
             o = o.transpose(-2, -3)
 
-        o = self._wrap_up(o, q_x)
+        o = self._wrap_up(o, q_x, g)
 
         return o
 

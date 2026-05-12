@@ -24,20 +24,37 @@ from torch.nn.parameter import Parameter
 
 sys.path.append(os.path.dirname(__file__))
 
+current_dir = os.path.dirname(__file__)
+extension_name = os.environ.get(
+    "PPIFLOW_LAYER_NORM_EXTENSION_NAME",
+    "fastfold_layer_norm_cuda_ppiflow_opt",
+)
+build_directory = os.environ.get(
+    "PPIFLOW_LAYER_NORM_BUILD_DIR",
+    os.path.join(
+        os.path.expanduser("~"),
+        ".cache",
+        "ppiflow",
+        "layer_norm",
+        extension_name,
+    ),
+)
+os.makedirs(build_directory, exist_ok=True)
+sys.path.append(build_directory)
+
 try:
-    fastfold_layer_norm_cuda = importlib.import_module("fastfold_layer_norm_cuda")
+    fastfold_layer_norm_cuda = importlib.import_module(extension_name)
 except ImportError:
     from models.layer_norm.torch_ext_compile import compile
 
-    current_dir = os.path.dirname(__file__)
     fastfold_layer_norm_cuda = compile(
-        name="fastfold_layer_norm_cuda",
+        name=extension_name,
         sources=[
             os.path.join(f"{current_dir}/kernel", file)
             for file in ["layer_norm_cuda.cpp", "layer_norm_cuda_kernel.cu"]
         ],
         extra_include_paths=[f"{current_dir}/kernel"],
-        build_directory=current_dir,
+        build_directory=build_directory,
     )
 
 

@@ -14,11 +14,24 @@
 # limitations under the License.
 
 from __future__ import annotations
+import os
 from functools import lru_cache
 from typing import Tuple, Any, Sequence, Optional
 
 import numpy as np
 import torch
+
+try:
+    import triton
+    import triton.language as tl
+    HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    HAS_TRITON = False
+
+
+USE_TRITON_ROT_UPDATE = os.environ.get("PPIFLOW_USE_TRITON_ROT_UPDATE", "1") == "1"
 
 
 def rot_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -57,6 +70,129 @@ def rot_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         ],
         dim=-2,
     )
+
+
+if HAS_TRITON:
+    @triton.jit
+    def _compose_rotmat_update_kernel(
+        rot_mats,
+        trans,
+        update,
+        update_mask,
+        out_rot_mats,
+        out_trans,
+        total: tl.constexpr,
+        has_mask: tl.constexpr,
+        block_size: tl.constexpr,
+    ):
+        offsets = tl.program_id(0) * block_size + tl.arange(0, block_size)
+        active = offsets < total
+
+        r_base = offsets * 9
+        t_base = offsets * 3
+        u_base = offsets * 6
+
+        qx = tl.load(update + u_base + 0, active, other=0.0)
+        qy = tl.load(update + u_base + 1, active, other=0.0)
+        qz = tl.load(update + u_base + 2, active, other=0.0)
+        tx = tl.load(update + u_base + 3, active, other=0.0)
+        ty = tl.load(update + u_base + 4, active, other=0.0)
+        tz = tl.load(update + u_base + 5, active, other=0.0)
+
+        update_scale = 1.0
+        if has_mask:
+            update_scale = tl.load(update_mask + offsets, active, other=0.0)
+        keep_scale = 1.0 - update_scale
+
+        qx2 = qx * qx
+        qy2 = qy * qy
+        qz2 = qz * qz
+        two_over_norm2 = 2.0 / (1.0 + qx2 + qy2 + qz2)
+        qxy = qx * qy
+        qxz = qx * qz
+        qyz = qy * qz
+
+        u00 = update_scale * (1.0 - two_over_norm2 * (qy2 + qz2)) + keep_scale
+        u01 = update_scale * (two_over_norm2 * (qxy - qz))
+        u02 = update_scale * (two_over_norm2 * (qxz + qy))
+        u10 = update_scale * (two_over_norm2 * (qxy + qz))
+        u11 = update_scale * (1.0 - two_over_norm2 * (qx2 + qz2)) + keep_scale
+        u12 = update_scale * (two_over_norm2 * (qyz - qx))
+        u20 = update_scale * (two_over_norm2 * (qxz - qy))
+        u21 = update_scale * (two_over_norm2 * (qyz + qx))
+        u22 = update_scale * (1.0 - two_over_norm2 * (qx2 + qy2)) + keep_scale
+
+        r00 = tl.load(rot_mats + r_base + 0, active, other=0.0)
+        r01 = tl.load(rot_mats + r_base + 1, active, other=0.0)
+        r02 = tl.load(rot_mats + r_base + 2, active, other=0.0)
+        r10 = tl.load(rot_mats + r_base + 3, active, other=0.0)
+        r11 = tl.load(rot_mats + r_base + 4, active, other=0.0)
+        r12 = tl.load(rot_mats + r_base + 5, active, other=0.0)
+        r20 = tl.load(rot_mats + r_base + 6, active, other=0.0)
+        r21 = tl.load(rot_mats + r_base + 7, active, other=0.0)
+        r22 = tl.load(rot_mats + r_base + 8, active, other=0.0)
+
+        tl.store(out_rot_mats + r_base + 0, r00 * u00 + r01 * u10 + r02 * u20, active)
+        tl.store(out_rot_mats + r_base + 1, r00 * u01 + r01 * u11 + r02 * u21, active)
+        tl.store(out_rot_mats + r_base + 2, r00 * u02 + r01 * u12 + r02 * u22, active)
+        tl.store(out_rot_mats + r_base + 3, r10 * u00 + r11 * u10 + r12 * u20, active)
+        tl.store(out_rot_mats + r_base + 4, r10 * u01 + r11 * u11 + r12 * u21, active)
+        tl.store(out_rot_mats + r_base + 5, r10 * u02 + r11 * u12 + r12 * u22, active)
+        tl.store(out_rot_mats + r_base + 6, r20 * u00 + r21 * u10 + r22 * u20, active)
+        tl.store(out_rot_mats + r_base + 7, r20 * u01 + r21 * u11 + r22 * u21, active)
+        tl.store(out_rot_mats + r_base + 8, r20 * u02 + r21 * u12 + r22 * u22, active)
+
+        old_tx = tl.load(trans + t_base + 0, active, other=0.0)
+        old_ty = tl.load(trans + t_base + 1, active, other=0.0)
+        old_tz = tl.load(trans + t_base + 2, active, other=0.0)
+        dt_x = r00 * tx + r01 * ty + r02 * tz
+        dt_y = r10 * tx + r11 * ty + r12 * tz
+        dt_z = r20 * tx + r21 * ty + r22 * tz
+        tl.store(out_trans + t_base + 0, old_tx + update_scale * dt_x, active)
+        tl.store(out_trans + t_base + 1, old_ty + update_scale * dt_y, active)
+        tl.store(out_trans + t_base + 2, old_tz + update_scale * dt_z, active)
+
+
+def _compose_q_update_vec_rotmat_triton(
+    rot_mats: torch.Tensor,
+    trans: torch.Tensor,
+    q_update_vec: torch.Tensor,
+    update_mask: Optional[torch.Tensor],
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    if not USE_TRITON_ROT_UPDATE or not HAS_TRITON:
+        return None
+    if torch.is_grad_enabled() or not q_update_vec.is_cuda:
+        return None
+    if q_update_vec.dtype != torch.float32:
+        return None
+    if q_update_vec.shape[-1] != 6 or trans.shape[-1] != 3:
+        return None
+    if rot_mats.shape[-2:] != (3, 3):
+        return None
+    if not q_update_vec.is_contiguous() or not trans.is_contiguous():
+        return None
+    if not rot_mats.is_contiguous():
+        return None
+    if update_mask is not None and not update_mask.is_contiguous():
+        return None
+
+    total = trans.numel() // 3
+    out_rot_mats = torch.empty_like(rot_mats)
+    out_trans = torch.empty_like(trans)
+    block_size = 256
+    grid = (triton.cdiv(total, block_size),)
+    _compose_rotmat_update_kernel[grid](
+        rot_mats,
+        trans,
+        q_update_vec,
+        update_mask,
+        out_rot_mats,
+        out_trans,
+        total,
+        update_mask is not None,
+        block_size,
+    )
+    return out_rot_mats, out_trans
 
 
 def rot_vec_mul(r: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
@@ -604,6 +740,41 @@ class Rotation:
             normalize_quats=normalize_quats,
         )
 
+    def compose_q_update_vec_rotmat(
+        self,
+        q_update_vec: torch.Tensor,
+        update_mask: torch.Tensor = None,
+    ):
+        """
+        Compose a quaternion update while keeping the rotation as matrices.
+
+        This is equivalent to multiplying by the quaternion (1, x, y, z)
+        represented by q_update_vec, but avoids converting the current
+        rotation matrix to a quaternion.
+        """
+        rot_mats = self.get_rot_mats()
+        ones = torch.ones_like(q_update_vec[..., :1])
+        update_quat = torch.cat((ones, q_update_vec), dim=-1)
+        update_quat = update_quat / torch.linalg.norm(
+            update_quat, dim=-1, keepdim=True
+        )
+        update_rot_mats = quat_to_rot(update_quat)
+
+        if update_mask is not None:
+            eye = torch.eye(
+                3,
+                dtype=update_rot_mats.dtype,
+                device=update_rot_mats.device,
+            )
+            eye = eye.view((1,) * len(update_rot_mats.shape[:-2]) + (3, 3))
+            update_rot_mats = (
+                update_rot_mats * update_mask[..., None]
+                + eye * (1 - update_mask[..., None])
+            )
+
+        new_rot_mats = rot_matmul(rot_mats, update_rot_mats)
+        return Rotation(rot_mats=new_rot_mats, quats=None)
+
 
 
     def compose_r(self, r: Rotation) -> Rotation:
@@ -1081,6 +1252,34 @@ class Rigid:
             q_vec, update_mask=update_mask)
 
         trans_update = self._rots.apply(t_vec)
+        if update_mask is not None:
+            trans_update = trans_update * update_mask
+        new_translation = self._trans + trans_update
+
+        return Rigid(new_rots, new_translation)
+
+    def compose_q_update_vec_rotmat(
+        self,
+        q_update_vec: torch.Tensor,
+        update_mask: torch.Tensor = None,
+    ):
+        rot_mats = self._rots.get_rot_mats()
+        fast_update = _compose_q_update_vec_rotmat_triton(
+            rot_mats,
+            self._trans,
+            q_update_vec,
+            update_mask,
+        )
+        if fast_update is not None:
+            new_rot_mats, new_translation = fast_update
+            return Rigid(Rotation(rot_mats=new_rot_mats, quats=None), new_translation)
+
+        q_vec, t_vec = q_update_vec[..., :3], q_update_vec[..., 3:]
+        new_rots = self._rots.compose_q_update_vec_rotmat(
+            q_vec, update_mask=update_mask
+        )
+
+        trans_update = rot_vec_mul(rot_mats, t_vec)
         if update_mask is not None:
             trans_update = trans_update * update_mask
         new_translation = self._trans + trans_update

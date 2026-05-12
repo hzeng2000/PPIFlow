@@ -17,7 +17,7 @@ def calc_distogram(pos, min_bin, max_bin, num_bins):
         max_bin,
         num_bins,
         device=pos.device)
-    upper = torch.cat([lower[1:], lower.new_tensor([1e8])], dim=-1)
+    upper = torch.cat([lower[1:], lower.new_full((1,), 1e8)], dim=-1)
     dgram = ((dists_2d > lower) * (dists_2d < upper)).type(pos.dtype)
     return dgram
 
@@ -54,7 +54,7 @@ def calc_inter_distogram(pos1, pos2, min_bin, max_bin, num_bins):
         max_bin,
         num_bins,
         device=pos1.device)
-    upper = torch.cat([lower[1:], lower.new_tensor([1e8])], dim=-1)
+    upper = torch.cat([lower[1:], lower.new_full((1,), 1e8)], dim=-1)
     dgram = ((dists_2d > lower) * (dists_2d < upper)).type(pos1.dtype)
     return dgram
 
@@ -93,5 +93,4 @@ def get_time_embedding(timesteps, embedding_dim, max_positions=2000):
         emb = F.pad(emb, (0, 1), mode='constant')
     assert emb.shape == (timesteps.shape[0], embedding_dim)
     return emb
-
 
